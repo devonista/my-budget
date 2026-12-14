@@ -195,4 +195,1083 @@ window.addEventListener('beforeprint',()=>{printSelection=activeSectionId;for(co
 window.addEventListener('afterprint',()=>{document.body.classList.remove('printing-sections');$('sectionWorkspace').hidden=false;placeWorkspaceSection(printSelection||'editorPanel');printSelection=null});
 
 boot().catch(e=>{console.error('Budget initialization failed',e);$('bootStatus').hidden=false;$('bootStatus').textContent='Başlanğıc yükləmə alınmadı. Qeydləri silmə; mövcud yedəyi qoruyub səhifəni yenidən aç.';$('appMain').inert=true});
+/* MY_BUDGET_RECORD_PROTECTION_V3 — yalnız bir dəfə əlavə et. */
+(function () {
+'use strict';
+
+if (window.BudgetUpdates) return;
+
+const oldNormalize = normalizeData;
+const oldCommit = commit;
+const oldPersist = persist;
+const oldRender = render;
+const oldOccurrences = occurrences;
+const RECOVERY_KEY = KEY + '-recovery-v3';
+
+let editingPlan = null;
+let mounted = false;
+let backupTimer = null;
+
+function check(ok, message) {
+    if (!ok) throw Error(message);
+}
+
+/* Köhnə məlumatları qoruyaraq yeni formata uyğunlaşdırır. */
+normalizeData = function (raw) {
+    check(
+        raw && [1, 2, 3].includes(raw.version),
+        'Yedək versiyası uyğun deyil.'
+    );
+
+    const out = oldNormalize({
+        ...raw,
+        version: raw.version === 3 ? 2 : raw.version
+    });
+
+    out.version = 3;
+
+    const trash = raw.trash === undefined ? [] : raw.trash;
+
+    check(
+        Array.isArray(trash) && trash.length <= 20000,
+        'Silinmiş qeydlər uyğun deyil.'
+    );
+
+    check(
+        trash.every(e =>
+            validEntry(e) &&
+            Number.isSafeInteger(e.deletedAt) &&
+            e.deletedAt >= 0
+        ) && unique(trash),
+        'Silinmiş qeyd etibarsızdır.'
+    );
+
+    check(
+        !trash.some(e => out.entries.some(x => x.id === e.id)),
+        'Qeyd həm tarixçədə, həm silinmişlərdədir.'
+    );
+
+    out.trash = trash.map(e => ({ ...e }));
+
+    for (const r of out.recurring) {
+        const original = raw.recurring.find(x => x.id === r.id);
+
+        check(
+            original.endMonth === undefined ||
+            original.endMonth === '' ||
+            (
+                validMonth(original.endMonth) &&
+                original.endMonth >= r.startMonth
+            ),
+            'Bitmə ayı düzgün deyil.'
+        );
+
+        check(
+            original.paused === undefined ||
+            typeof original.paused === 'boolean',
+            'Planın vəziyyəti düzgün deyil.'
+        );
+
+        r.endMonth = original.endMonth || '';
+        r.paused = original.paused === true;
+    }
+
+    return out;
+};
+
+/* Bunlar tətbiqdaxili bərpa nüsxələridir, xarici yedək deyil. */
+function checkpoint(snapshot) {
+    try {
+        let rows = JSON.parse(
+            localStorage.getItem(RECOVERY_KEY) || '[]'
+        );
+
+        if (!Array.isArray(rows)) rows = [];
+
+        const value = JSON.stringify(snapshot);
+
+        if (rows.at(-1)?.value === value) return;
+
+        rows.push({
+            time: Date.now(),
+            value
+        });
+
+        localStorage.setItem(
+            RECOVERY_KEY,
+            JSON.stringify(rows.slice(-5))
+        );
+    } catch (error) {
+        storageState.warning =
+            'Yerli bərpa nüsxəsi yazılmadı. ' +
+            'Tətbiqdən kənar şifrəli yedək saxla.';
+    }
+}
+
+/* Silinən əməliyyatları silinmişlərə keçirir. */
+commit = function (mutator, label, animateId = null) {
+    const before = clone(state);
+    checkpoint(before);
+
+    return oldCommit(function (next) {
+        mutator(next);
+
+        next.version = 3;
+        next.trash = next.trash || [];
+
+        for (const e of before.entries) {
+            const remains = next.entries.some(x => x.id === e.id);
+            const alreadyDeleted = next.trash.some(x => x.id === e.id);
+
+            if (!remains && !alreadyDeleted) {
+                next.trash.push({
+                    ...e,
+                    deletedAt: Date.now()
+                });
+            }
+        }
+
+        next.trash = next.trash.filter(
+            e => !next.entries.some(x => x.id === e.id)
+        );
+    }, label, animateId);
+};
+
+function nativeBackup() {
+    if (!window.BudgetVault) return;
+
+    try {
+        window.BudgetVault.save(
+            JSON.stringify(normalizeData(state))
+        );
+    } catch (error) {
+        toast(
+            'Avtomatik yedək göndərilmədi. ' +
+            'Əl ilə şifrəli yedək saxla.',
+            true
+        );
+    }
+}
+
+persist = function () {
+    checkpoint(clone(state));
+
+    const result = oldPersist();
+
+    if (window.BudgetVault) {
+        clearTimeout(backupTimer);
+        backupTimer = setTimeout(nativeBackup, 1500);
+    }
+
+    return result;
+};
+
+/* Bitmə ayını və dayandırılmış planları nəzərə alır. */
+occurrences = function (s, bounds) {
+    return oldOccurrences(s, bounds).filter(o =>
+        o.paid ||
+        (
+            (!o.endMonth || o.occurrence <= o.endMonth) &&
+            !o.paused
+        )
+    );
+};
+
+/* Hər kredit və hər ay üçün ayrıca, təkrarsız əməliyyat. */
+function addPayment(id, month, date) {
+    const r = state.recurring.find(x => x.id === id);
+
+    check(r, 'Plan tapılmadı.');
+
+    check(
+        validMonth(month) &&
+        month >= r.startMonth &&
+        (!r.endMonth || month <= r.endMonth),
+        'Ay kredit müddətinə daxil deyil.'
+    );
+
+    check(
+        !r.paused,
+        'Plan dayandırılıb. Əvvəl planı aktiv et.'
+    );
+
+    check(
+        validDate(date) && date <= today(),
+        'Bugünkü və ya keçmiş düzgün ödəniş tarixi seç.'
+    );
+
+    check(
+        !state.entries.some(e =>
+            e.recId === id && e.occurrence === month
+        ),
+        'Bu kreditin həmin aylıq ödənişi artıq əlavə edilib.'
+    );
+
+    check(
+        !(state.trash || []).some(e =>
+            e.recId === id && e.occurrence === month
+        ),
+        'Bu ödəniş silinmişlərdədir. ' +
+        'Oradan bərpa et; təkrar əlavə edilmədi.'
+    );
+
+    const entry = {
+        id: uid(),
+        type: 'expense',
+        cents: r.cents,
+        date,
+        category: r.category,
+        note: r.label,
+        recId: id,
+        occurrence: month
+    };
+
+    return commit(
+        s => s.entries.push(entry),
+        'Aylıq ödəniş xərcə əlavə edildi',
+        entry.id
+    );
+}
+
+payOccurrence = function (id, month) {
+    attempt(() =>
+        addPayment(id, month, $('paymentDate').value)
+    );
+};
+
+function restoreRecord(id) {
+    const entry = (state.trash || []).find(x => x.id === id);
+
+    check(entry, 'Silinmiş qeyd tapılmadı.');
+
+    check(
+        !state.entries.some(x =>
+            x.id === id ||
+            (
+                entry.recId &&
+                x.recId === entry.recId &&
+                x.occurrence === entry.occurrence
+            )
+        ),
+        'Bu ödəniş artıq tarixçədədir.'
+    );
+
+    const { deletedAt, ...record } = entry;
+
+    return commit(s => {
+        s.trash = s.trash.filter(x => x.id !== id);
+        s.entries.push(record);
+    }, 'Qeyd bərpa edildi', id);
+}
+
+/* Seçilmiş təqvim ayı ilə əvvəlki təqvim ayını müqayisə edir. */
+function compareCalendar(s, month) {
+    const previousMonth = shiftMonth(month, -1);
+    const calendar = { mode: 'calendar', payday: 1 };
+
+    const currentEntries = periodEntries(
+        s.entries,
+        periodBounds(month, calendar)
+    );
+
+    const previousEntries = periodEntries(
+        s.entries,
+        periodBounds(previousMonth, calendar)
+    );
+
+    const now = summarize(currentEntries);
+    const previous = summarize(previousEntries);
+
+    const rows = [
+        ['Gəlir', now.income, previous.income],
+        ['Xərc', now.expense, previous.expense],
+        [
+            'Dövr qalığı',
+            now.income - now.expense,
+            previous.income - previous.expense
+        ]
+    ];
+
+    const categories = cats.expense.map(category => [
+        category,
+        currentEntries
+            .filter(e =>
+                e.type === 'expense' &&
+                e.category === category
+            )
+            .reduce((sum, e) => sum + e.cents, 0),
+        previousEntries
+            .filter(e =>
+                e.type === 'expense' &&
+                e.category === category
+            )
+            .reduce((sum, e) => sum + e.cents, 0)
+    ]).filter(row => row[1] || row[2]);
+
+    return {
+        month,
+        previousMonth,
+        hasCurrent: currentEntries.length > 0,
+        hasPrevious: previousEntries.length > 0,
+        rows,
+        categories
+    };
+}
+
+/* Mövcud qeydləri əvəz etmədən yedəyi birləşdirir. */
+function mergeBackup(current, incoming) {
+    const a = normalizeData(current);
+    const b = normalizeData(incoming);
+    const out = clone(a);
+
+    let added = 0;
+    let conflicts = 0;
+
+    for (const entry of b.entries) {
+        const existing = out.entries.find(x =>
+            x.id === entry.id ||
+            (
+                entry.recId &&
+                x.recId === entry.recId &&
+                x.occurrence === entry.occurrence
+            )
+        );
+
+        if (existing) {
+            if (JSON.stringify(existing) !== JSON.stringify(entry)) {
+                conflicts++;
+            }
+            continue;
+        }
+
+        const deleted = out.trash.some(x =>
+            x.id === entry.id ||
+            (
+                entry.recId &&
+                x.recId === entry.recId &&
+                x.occurrence === entry.occurrence
+            )
+        );
+
+        if (deleted) continue;
+
+        out.entries.push(clone(entry));
+        added++;
+    }
+
+    for (const entry of b.trash) {
+        if (
+            !out.entries.some(x => x.id === entry.id) &&
+            !out.trash.some(x => x.id === entry.id)
+        ) {
+            out.trash.push(clone(entry));
+        }
+    }
+
+    for (const key of ['recurring', 'goals', 'templates']) {
+        for (const item of b[key]) {
+            if (!out[key].some(x => x.id === item.id)) {
+                out[key].push(clone(item));
+            }
+        }
+    }
+
+    for (const limit of b.limits) {
+        const exists = out.limits.some(x =>
+            x.id === limit.id ||
+            (
+                x.period === limit.period &&
+                x.category === limit.category
+            )
+        );
+
+        if (!exists) out.limits.push(clone(limit));
+    }
+
+    for (const badge of b.achievements) {
+        if (!out.achievements.some(x => x.key === badge.key)) {
+            out.achievements.push(clone(badge));
+        }
+    }
+
+    out.updatedAt = Math.max(
+        Date.now(),
+        a.updatedAt + 1,
+        b.updatedAt + 1
+    );
+
+    return {
+        data: normalizeData(out),
+        added,
+        conflicts
+    };
+}
+
+async function importSafe(event) {
+    const file = event.target.files[0];
+    if (!file) return;
+
+    try {
+        check(
+            file.size <= 20000000,
+            'Yedək 20 MB-dan böyükdür.'
+        );
+
+        const raw = JSON.parse(await file.text());
+
+        const incoming = raw.kind === 'budget-encrypted-backup'
+            ? await decryptState(raw, $('backupPassword').value)
+            : normalizeData(raw);
+
+        const merged = mergeBackup(state, incoming);
+
+        if (!confirm(
+            'Yedək birləşdirilsin? ' +
+            merged.added + ' yeni qeyd. ' +
+            merged.conflicts +
+            ' fərqli/təkrar qeyd üçün cari məlumat saxlanacaq. ' +
+            'Mövcud qeydlər əvəz edilməyəcək.'
+        )) return;
+
+        checkpoint(state);
+
+        undoStack.push({
+            state: clone(state),
+            label: 'Yedək birləşdirildi'
+        });
+
+        if (undoStack.length > 20) undoStack.shift();
+
+        state = merged.data;
+        reset();
+
+        await persist();
+        render();
+
+        $('backupPassword').value = '';
+        $('backupConfirm').value = '';
+
+        toast(
+            'Yedək birləşdirildi: ' +
+            merged.added +
+            ' yeni qeyd. Saxlama vəziyyətini yoxla.'
+        );
+    } catch (error) {
+        toast(error.message || 'Yedək oxunmadı.', true);
+    } finally {
+        event.target.value = '';
+    }
+}
+
+importBackup = importSafe;
+
+function section(id, title, parent) {
+    const box = text('section', '', 'feature-section');
+    box.id = id;
+    box.dataset.gleanId = id;
+    box.append(text('h3', title));
+    parent.append(box);
+    return box;
+}
+
+function field(parent, id, label, kind = 'text') {
+    const box = text('div', '', 'field');
+    const caption = text('label', label);
+    const input = text('input');
+
+    caption.setAttribute('for', id);
+    input.id = id;
+    input.type = kind;
+
+    if (kind === 'text') input.inputMode = 'decimal';
+
+    box.append(caption, input);
+    parent.append(box);
+
+    return input;
+}
+
+function amountRow(parent, label, value, previous, hasPrevious, max) {
+    const box = text('article', '', 'feature-record');
+    box.append(text('strong', label));
+
+    const values = [
+        [monthLabel($('month').value), value],
+        [monthLabel(shiftMonth($('month').value, -1)), previous]
+    ];
+
+    for (const [name, amount] of values) {
+        const positive =
+            label === 'Gəlir' ||
+            (label === 'Dövr qalığı' && amount >= 0);
+
+        const heading = text('div', '', 'bar-label');
+
+        heading.append(
+            text('span', name),
+            text(
+                'span',
+                money(amount),
+                positive ? 'positive' : 'negative'
+            )
+        );
+
+        box.append(
+            heading,
+            bar(
+                Math.abs(amount),
+                max,
+                positive ? 'income' : 'expense'
+            )
+        );
+    }
+
+    const difference = value - previous;
+
+    const percent = previous === 0
+        ? null
+        : difference / Math.abs(previous) * 100;
+
+    let note;
+
+    if (!hasPrevious) {
+        note = 'Keçmiş ay üçün qeyd yoxdur.';
+    } else if (state.settings.privacy) {
+        note = 'Fərq gizlidir.';
+    } else {
+        note =
+            'Fərq: ' +
+            (difference > 0 ? '+' : '') +
+            money(difference);
+
+        note += percent === null
+            ? ' · Faiz: baza sıfırdır.'
+            : ' · ' + new Intl.NumberFormat('az-AZ', {
+                maximumFractionDigits: 1,
+                signDisplay: 'exceptZero'
+            }).format(percent) + '%';
+    }
+
+    box.append(text('p', note, 'note'));
+    parent.append(box);
+}
+
+function renderComparison() {
+    const box = $('buCompare');
+    if (!box) return;
+
+    box.replaceChildren(text('h3', 'Keçmiş ayla müqayisə'));
+
+    const data = compareCalendar(state, $('month').value);
+
+    box.append(text(
+        'p',
+        'Tam təqvim ayları: ' +
+        monthLabel(data.month) + ' və ' +
+        monthLabel(data.previousMonth) +
+        '. Maaş dövründən ayrıdır. ' +
+        'Cari ay bitməyibsə, indiyədək yazılmış qeydlər göstərilir.',
+        'note'
+    ));
+
+    if (!data.hasCurrent) {
+        box.append(text(
+            'p',
+            'Seçilən ay üçün qeyd yoxdur.',
+            'note'
+        ));
+    }
+
+    for (const [label, value, previous] of data.rows) {
+        amountRow(
+            box,
+            label,
+            value,
+            previous,
+            data.hasPrevious,
+            Math.max(1, Math.abs(value), Math.abs(previous))
+        );
+    }
+
+    const details = text('details');
+
+    details.append(text(
+        'summary',
+        'Kateqoriyalar üzrə müqayisə'
+    ));
+
+    for (const [label, value, previous] of data.categories) {
+        amountRow(
+            details,
+            label,
+            value,
+            previous,
+            data.hasPrevious,
+            Math.max(1, value, previous)
+        );
+    }
+
+    box.append(details);
+}
+
+function renderTrash() {
+    const box = $('buTrash');
+    if (!box) return;
+
+    box.replaceChildren(text('h3', 'Silinmiş qeydlər'));
+
+    box.append(text(
+        'p',
+        'Qeydlər burada müddətsiz saxlanır və hesabatlara daxil edilmir. ' +
+        'Bərpa etdikdə yenidən hesablanır. ' +
+        'Tətbiqi silməkdən qoruyan ayrıca yedək deyil.',
+        'note'
+    ));
+
+    const rows = (state.trash || []).slice().reverse();
+
+    if (!rows.length) {
+        box.append(text('p', 'Silinmiş qeyd yoxdur.', 'note'));
+    }
+
+    for (const entry of rows) {
+        const row = text('article', '', 'feature-record');
+        row.dataset.gleanId = 'trash-' + entry.id;
+
+        row.append(
+            text('strong', entry.note || entry.category),
+            text('p', entry.date + ' · ' + money(entry.cents)),
+            button(
+                'Bərpa et',
+                '',
+                () => attempt(() => restoreRecord(entry.id))
+            )
+        );
+
+        box.append(row);
+    }
+
+    box.append(text('h4', 'Yerli bərpa nüsxələri'));
+
+    try {
+        const snapshots = JSON.parse(
+            localStorage.getItem(RECOVERY_KEY) || '[]'
+        );
+
+        for (const item of snapshots.slice().reverse()) {
+            box.append(button(
+                new Date(item.time).toLocaleString('az-AZ') +
+                ' — çatışmayanları birləşdir',
+                '',
+                () => attempt(() => {
+                    const merged = mergeBackup(
+                        state,
+                        JSON.parse(item.value)
+                    );
+
+                    check(
+                        confirm(
+                            'Mövcud qeydlər saxlanaraq ' +
+                            merged.added + ' qeyd birləşdirilsin?'
+                        ),
+                        'Bərpa ləğv edildi.'
+                    );
+
+                    checkpoint(state);
+                    state = merged.data;
+                    persist();
+                    render();
+
+                    toast('Yerli nüsxə birləşdirildi.');
+                })
+            ));
+        }
+    } catch (error) {
+        box.append(text(
+            'p',
+            'Yerli bərpa nüsxələri oxunmadı; ayrıca yedəyini qoru.',
+            'note'
+        ));
+    }
+}
+
+function editPlan(id) {
+    const plan = state.recurring.find(x => x.id === id);
+    if (!plan) return;
+
+    editingPlan = id;
+
+    $('planLabel').value = plan.label;
+    $('planAmount').value = moneyInput(plan.cents);
+    $('planCategory').value = plan.category;
+    $('planDay').value = plan.day;
+    $('planStart').value = plan.startMonth;
+    $('buPlanEnd').value = plan.endMonth || '';
+
+    $('addPlan').textContent = 'Plan dəyişikliklərini saxla';
+    $('buPlanCancel').hidden = false;
+
+    $('planLabel').scrollIntoView({ block: 'center' });
+}
+
+function savePlan() {
+    attempt(() => {
+        const day = Number($('planDay').value);
+        const startMonth = $('planStart').value;
+        const endMonth = $('buPlanEnd').value;
+
+        check(
+            Number.isInteger(day) &&
+            day >= 1 && day <= 31 &&
+            validMonth(startMonth),
+            'Gün və başlanğıc ayını düzgün seç.'
+        );
+
+        check(
+            !endMonth ||
+            (validMonth(endMonth) && endMonth >= startMonth),
+            'Bitmə ayı başlanğıcdan əvvəl ola bilməz.'
+        );
+
+        const previous = state.recurring.find(
+            x => x.id === editingPlan
+        );
+
+        const plan = {
+            id: previous?.id || uid(),
+            label: readLabel('planLabel'),
+            category: $('planCategory').value,
+            cents: readAmount('planAmount'),
+            day,
+            startMonth,
+            endMonth,
+            paused: previous?.paused || false
+        };
+
+        const saved = commit(s => {
+            const index = s.recurring.findIndex(
+                x => x.id === plan.id
+            );
+
+            if (index < 0) {
+                s.recurring.push(plan);
+            } else {
+                s.recurring[index] = plan;
+            }
+        }, 'Plan saxlanıldı; keçmiş faktiki ödənişlər dəyişmədi.');
+
+        if (saved) resetPlan();
+    });
+}
+
+function resetPlan() {
+    editingPlan = null;
+
+    $('planLabel').value = '';
+    $('planAmount').value = '';
+    $('buPlanEnd').value = '';
+
+    $('addPlan').textContent = 'Aylıq plan əlavə et';
+    $('buPlanCancel').hidden = true;
+}
+
+renderPlans = function (bounds) {
+    const box = $('planList');
+    box.replaceChildren();
+
+    const plans = occurrences(state, bounds);
+
+    if (!plans.length) {
+        box.append(text(
+            'p',
+            'Bu dövr üçün aktiv aylıq ödəniş yoxdur.',
+            'note'
+        ));
+    }
+
+    for (const plan of plans) {
+        const row = text('article', '', 'feature-record');
+
+        row.dataset.gleanId =
+            'plan-' + plan.id + '-' + plan.occurrence;
+
+        row.append(
+            text('strong', plan.label),
+            text(
+                'p',
+                money(plan.cents) + ' · ' +
+                plan.due + ' · ' +
+                (
+                    plan.paid
+                        ? 'Xərcə əlavə edilib'
+                        : 'Hələ əlavə edilməyib'
+                )
+            )
+        );
+
+        const deleted = (state.trash || []).find(e =>
+            e.recId === plan.id &&
+            e.occurrence === plan.occurrence
+        );
+
+        if (!plan.paid) {
+            row.append(
+                deleted
+                    ? button(
+                        'Silinmiş ödənişi bərpa et',
+                        '',
+                        () => attempt(() =>
+                            restoreRecord(deleted.id)
+                        )
+                    )
+                    : button(
+                        'Bu ay xərcə əlavə et',
+                        '',
+                        () => payOccurrence(
+                            plan.id,
+                            plan.occurrence
+                        )
+                    )
+            );
+        }
+
+        box.append(row);
+    }
+
+    const definitions = $('planDefinitions');
+    definitions.replaceChildren();
+
+    for (const plan of state.recurring) {
+        const row = text('article', '', 'feature-record');
+        row.dataset.gleanId = 'plan-definition-' + plan.id;
+
+        row.append(
+            text('strong', plan.label),
+            text(
+                'p',
+                money(plan.cents) +
+                ' · hər ayın ' + plan.day + '-i · ' +
+                plan.startMonth + ' — ' +
+                (plan.endMonth || 'müddətsiz') +
+                (plan.paused ? ' · Dayandırılıb' : '')
+            ),
+            button('Düzəlt', '', () => editPlan(plan.id)),
+            button(
+                plan.paused ? 'Aktiv et' : 'Dayandır',
+                '',
+                () => commit(s => {
+                    s.recurring.find(
+                        x => x.id === plan.id
+                    ).paused = !plan.paused;
+                }, 'Planın vəziyyəti dəyişdi. Keçmiş ödənişlər qorundu.')
+            )
+        );
+
+        definitions.append(row);
+    }
+};
+
+function updateVaultStatus() {
+    const box = $('buVaultStatus');
+    if (!box) return;
+
+    try {
+        box.textContent = window.BudgetVault
+            ? window.BudgetVault.status()
+            : 'Bu APK-də avtomatik qovluq yedəyi hələ qoşulmayıb. ' +
+              'Hazırda “Şifrəli yedək endir” düyməsindən istifadə et.';
+    } catch (error) {
+        box.textContent = 'Yedəyin vəziyyəti oxunmadı.';
+    }
+}
+
+function mount() {
+    if (mounted) return;
+
+    const report = $('insightSection');
+    const data = $('dataSection');
+
+    if (!report || !data) return;
+
+    mounted = true;
+
+    const style = text('style', `
+        .bu-update-note {
+            overflow-wrap: anywhere;
+        }
+
+        .bu-update-note input {
+            width: 100%;
+            box-sizing: border-box;
+        }
+
+        .bu-update-note button {
+            min-height: 44px;
+            white-space: normal;
+        }
+
+        .bu-update-note .feature-record {
+            margin-top: 12px;
+        }
+
+        @media print {
+            .bu-update-note button,
+            .bu-update-note input {
+                display: none !important;
+            }
+
+            @page {
+                size: auto !important;
+            }
+        }
+    `);
+
+    document.head.append(style);
+
+    section(
+        'buCompare',
+        'Keçmiş ayla müqayisə',
+        report
+    ).classList.add('bu-update-note');
+
+    section(
+        'buTrash',
+        'Silinmiş qeydlər',
+        data
+    ).classList.add('bu-update-note');
+
+    field(
+        $('planStart').parentElement.parentElement,
+        'buPlanEnd',
+        'Bitmə ayı (boşdursa müddətsiz)',
+        'month'
+    );
+
+    const cancel = button(
+        'Plan redaktəsini ləğv et',
+        '',
+        resetPlan
+    );
+
+    cancel.id = 'buPlanCancel';
+    cancel.hidden = true;
+
+    $('planSection').append(cancel);
+    $('addPlan').onclick = savePlan;
+    $('importFile').onchange = importSafe;
+
+    const vault = section(
+        'buVault',
+        'Avtomatik şifrəli yedək',
+        data
+    );
+
+    vault.classList.add('bu-update-note');
+
+    vault.append(text(
+        'p',
+        'Qovluğu və yedək şifrəsini seçdikdən sonra tətbiq açıq olarkən ' +
+        'dəyişikliklərdən sonra ayrıca tarixli yedək yazılır. ' +
+        'Əvvəlki fayllar avtomatik silinmir. ' +
+        'Şifrəni unutma: başqa telefonda bərpa üçün lazımdır.',
+        'note'
+    ));
+
+    const password = field(
+        vault,
+        'buVaultPass',
+        'Yedək şifrəsi (ən azı 10 işarə)',
+        'password'
+    );
+
+    password.autocomplete = 'new-password';
+
+    const repeat = field(
+        vault,
+        'buVaultRepeat',
+        'Şifrəni təkrar yaz',
+        'password'
+    );
+
+    repeat.autocomplete = 'new-password';
+
+    const setup = button(
+        'Qovluq seç və avtomatik yedəyi aktiv et',
+        '',
+        () => attempt(() => {
+            check(
+                password.value.length >= 10,
+                'Ən azı 10 işarəli şifrə yaz.'
+            );
+
+            check(
+                password.value === repeat.value,
+                'Şifrələr eyni deyil.'
+            );
+
+            window.BudgetVault.configure(password.value);
+
+            password.value = '';
+            repeat.value = '';
+        })
+    );
+
+    setup.disabled = !window.BudgetVault;
+    vault.append(setup);
+
+    const stop = button(
+        'Avtomatik yedəyi dayandır',
+        '',
+        () => {
+            window.BudgetVault.disable();
+            updateVaultStatus();
+        }
+    );
+
+    stop.disabled = !window.BudgetVault;
+    vault.append(stop);
+
+    const status = text('p', '', 'note');
+    status.id = 'buVaultStatus';
+    status.setAttribute('aria-live', 'polite');
+
+    vault.append(status);
+    updateVaultStatus();
+}
+
+render = function (...args) {
+    mount();
+
+    const result = oldRender(...args);
+
+    renderComparison();
+    renderTrash();
+    updateVaultStatus();
+
+    return result;
+};
+
+window.BudgetUpdates = {
+    compareCalendar,
+    mergeBackup,
+    addPayment,
+    restoreRecord,
+    normalize: normalizeData,
+    render: () => render(),
+    refreshBackupStatus: updateVaultStatus,
+    backup: nativeBackup
+};
+
+if (document.addEventListener) {
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            clearTimeout(backupTimer);
+            nativeBackup();
+        }
+    });
+}
+
+if (ready) render();
+
+})();
 
