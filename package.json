@@ -1,0 +1,14 @@
+{
+  "name": "my-budget",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local-first personal budget tracker with an Azerbaijani interface.",
+  "scripts": {
+    "test": "node --test tests/budget.test.cjs",
+    "check": "python3 tests/validate_project.py",
+    "build": "python3 tools/build_site.py"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
