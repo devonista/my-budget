@@ -1,0 +1,47 @@
+name: Build My Budget APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Generate offline Android project
+        run: python3 build_android.py --source . --output android-offline
+      - name: Check JavaScript and existing budget tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          SITE=android-offline/app/src/main/assets/site
+          node --check "$SITE/assets/js/app.js"
+          node --check "$SITE/assets/js/android-bridge.js"
+          if [ -f budget.test.cjs ]; then
+            mkdir -p "$SITE/tests"
+            cp budget.test.cjs "$SITE/tests/budget.test.cjs"
+            node --test "$SITE/tests/budget.test.cjs"
+            rm "$SITE/tests/budget.test.cjs"
+            rmdir "$SITE/tests"
+          fi
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Build installable test APK
+        working-directory: android-offline
+        run: gradle --no-daemon :app:assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: My-Budget-offline-APK
+          path: android-offline/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
